@@ -2,74 +2,83 @@
 
 namespace App\Console\Commands;
 
-use Illuminate\Console\Command;
 use App\Models\Site;
-use Illuminate\Http\Client\Response;
+use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 
 class CheckWebsites extends Command
 {
     protected $signature = 'monitor:check';
-    protected $description = 'Semua status di databse secara otomatis';
-    public function handle()
+    protected $description = 'Automated high-level website health monitoring';
+
+    public function handle(): void
     {
-        $this->info('Starting website checks...');
-        $sites = Site::all();
+        $this->info('Starting automated monitoring at ' . now());
 
-        foreach ($sites as $site) {
+        // Menggunakan chunk untuk efisiensi memori jika data sudah ribuan
+        Site::chunk(100, function ($sites) {
             foreach ($sites as $site) {
-            // 1. Ambil status lama SEBELUM diupdate
-            $oldStatus = $site->status;
-
-            try {
-                $startTime = microtime(true);
-                $response = Http::timeout(10)
-                    ->withoutVerifying()
-                    ->withHeaders([
-                        'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36',
-                    ])
-                    ->get($site->url);
-
-                $endTime = microtime(true);
-                $duration = round(($endTime - $startTime) * 1000);
-
-                $status = $response->successful() ? 'up' : 'down';
-
-                // 2. Update Database
-                $site->update([
-                    'status' => $status,
-                    'last_checked_at' => now(),
-                ]);
-
-                // 3. LOGIKA NOTIFIKASI: Jika berubah dari UP ke DOWN
-                if ($oldStatus === 'up' && $status === 'down') {
-                    $site->user->notify(new \App\Notifications\SiteDownNotification($site));
-                    $this->warn("Notification sent to {$site->user->email} for {$site->url}");
-                }
-
-                $site->logs()->create([
-                    'response_code' => $response->status(),
-                    'response_time' => $duration,
-                    'status' => $status,
-                ]);
-
-                $this->info("Checked: {$site->url} - Status: {$status}");
-
-            } catch (\Exception $e) {
-                // Jika terjadi error koneksi, status otomatis down
-                if ($oldStatus === 'up') {
-                    $site->user->notify(new \App\Notifications\SiteDownNotification($site));
-                }
-
-                $site->update([
-                    'status' => 'down',
-                    'last_checked_at' => now(),
-                ]);
-
-                $this->error("Failed: {$site->url}. Error: " . $e->getMessage());
+                $this->check($site);
             }
+        });
+
+        $this->info('All sites have been processed.');
+    }
+
+    /**
+     * Core monitoring logic for a single site.
+     */
+    private function check(Site $site): void
+    {
+        $startTime = microtime(true);
+        $oldStatus = $site->status;
+
+        try {
+            // Gunakan HEAD request agar lebih cepat (tidak download body HTML)
+            $response = Http::timeout(10)
+                ->withoutVerifying()
+                ->withHeaders(['User-Agent' => 'UptimeMonitor/1.0'])
+                ->head($site->url); // Senior tip: use HEAD, not GET for uptime
+
+            $status = $response->successful() ? 'up' : 'down';
+            $statusCode = $response->status();
+        } catch (\Exception $e) {
+            $status = 'down';
+            $statusCode = 500;
+            Log::error("Monitor Error for {$site->url}: " . $e->getMessage());
         }
 
-        $this->info('Website check completed.');
+        $duration = round((microtime(true) - $startTime) * 1000);
+
+        // Update & Log
+        $this->processResults($site, $status, $statusCode, $duration, $oldStatus);
+    }
+
+    /**
+     * Persist results and trigger notifications
+     */
+    private function processResults(Site $site, string $status, int $code, int $duration, ?string $oldStatus): void
+    {
+        // 1. Update status utama
+        $site->update([
+            'status' => $status,
+            'last_checked' => now(),
+        ]);
+
+        // 2. Simpan history log
+        $site->logs()->create([
+            'response_code' => $code,
+            'response_time' => $duration,
+            'status' => $status,
+        ]);
+
+        // 3. Trigger Notification jika status berubah (UP -> DOWN)
+        if ($oldStatus === 'up' && $status === 'down') {
+            $site->user->notify(new \App\Notifications\SiteDownNotification($site));
+            $this->warn("ALERT: {$site->url} is DOWN!");
+        }
+
+        $this->line("<info>[{$status}]</info> {$site->url} - {$duration}ms");
     }
 }

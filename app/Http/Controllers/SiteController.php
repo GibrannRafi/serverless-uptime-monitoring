@@ -10,39 +10,60 @@ use App\Models\Site;
 class SiteController extends Controller
 {
     // Tambahkan Site $site di parameter
-public function check(Site $site)
-{
-    try {
-        // Gunakan $site->url dari database
-        $response = Http::timeout(10)->get($site->url);
+    public function check(Site $site)
+    {
+        try {
+            // Gunakan $site->url dari database
+            $response = Http::timeout(10)->get($site->url);
 
-        // Perhatikan penulisan: successful()
-        $status = $response->successful() ? 'up' : 'down';
-    } catch (\Exception $e) {
-        $status = 'down';
+            // Perhatikan penulisan: successful()
+            $status = $response->successful() ? 'up' : 'down';
+        } catch (\Exception $e) {
+            $status = 'down';
+        }
+
+        $site->update([
+            'status' => $status,
+            'last_checked' => now(),
+        ]);
+
+        return back()->with('status', "Check Completed");
     }
-
-    $site->update([
-        'status' => $status,
-        'last_checked' => now(),
-    ]);
-
-    return back()->with('status', "Check Completed");
-}
 
     public function index()
     {
-        $sites = Auth::user()->sites()->latest()->get();
-        return view('dashboard', compact('sites'));
-    }
+        $sites = auth()->user()->sites()->with('logs')->get();
 
-    public function show (Site $site)
+
+        foreach ($sites as $site) {
+            $totalLogs = $site->logs->count();
+            $upLogs = $site->logs->where('status', 'up')->count();
+
+            $site->uptime_percentage = $totalLogs > 0
+                ? round(($upLogs / $totalLogs) * 100, 2)
+                : 100;
+        }
+
+        $stats = [
+            'total' => $sites->count(),
+            'up'    => $sites->where('status', 'up')->count(),
+            'down'  => $sites->where('status', 'down')->count(),
+        ];
+
+        return view('dashboard', compact('sites', 'stats'));
+    }
+    public function show(Site $site)
     {
-       if ($site->user_id !== Auth::id()) {
-           abort(403);
-       }
-       $logs = $site->logs()->latest()->take(10)->get();
-       return view('sites.show', compact('site', 'logs'));
+        $logs = $site->logs()->latest()->limit(20)->get()->reverse();
+        $labels = $logs->pluck('created_at')->map(fn($date) => $date->format('H:i'));
+        $chartData = $logs->pluck('response_time');
+
+        return view('sites.show', [
+            'site' => $site,
+            'logs' => $logs->reverse(),
+            'labels' => $labels,
+            'chartData' => $chartData,
+        ]);
     }
     public function store(Request $request)
     {
@@ -58,5 +79,17 @@ public function check(Site $site)
         ]);
 
         return redirect()->back()->with('success', 'Site added successfully!');
+    }
+
+    public function destroy(Site $site)
+    {
+
+        if ($site->user_id !== auth()->id()) {
+            abort(403);
+        }
+
+        $site->delete();
+
+        return back()->with('success', 'Website berhasil dihapus dari daftar pantauan.');
     }
 }
